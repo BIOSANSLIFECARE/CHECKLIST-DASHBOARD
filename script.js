@@ -493,12 +493,13 @@ function renderDashboard(result) {
 
   lastResult = result;
   currentTasks = result.tasks || [];
+  currentTasks.forEach(t => { t._today = isTodayTask(t); });
 
   document.getElementById("totalTasks").textContent =
     currentTasks.length;
 
   document.getElementById("todayTasks").textContent =
-    currentTasks.filter(isTodayTask).length;
+    currentTasks.filter(t => t._today).length;
 
   document.getElementById("pendingTasks").textContent =
     currentTasks.filter(t => t.status === "Pending").length;
@@ -552,7 +553,7 @@ function renderTasks() {
 
   const filtered = currentTasks.filter(task => {
     if (currentFilter === "All") return true;
-    if (currentFilter === "Today") return isTodayTask(task);
+    if (currentFilter === "Today") return task._today;
     return task.status === currentFilter;
   });
 
@@ -562,7 +563,7 @@ function renderTasks() {
   // Aaj ke pending tasks sabse upar, phir baaki
   filtered.sort((a, b) => {
     const rank = t =>
-      t.status !== "Completed" && isTodayTask(t) ? 0 :
+      t.status !== "Completed" && t._today ? 0 :
       t.status !== "Completed" ? 1 : 2;
     return rank(a) - rank(b);
   });
@@ -592,11 +593,13 @@ function renderTasks() {
     return span;
   }
 
+  const frag = document.createDocumentFragment();
+
   filtered.forEach(task => {
     const isDone = task.status === "Completed";
 
     const div = document.createElement("div");
-    const isToday = isTodayTask(task);
+    const isToday = task._today;
     div.className = "task" + (isDone ? " is-done" : "") +
       (isToday ? " is-today" : "");
 
@@ -637,7 +640,12 @@ function renderTasks() {
     status.textContent = isDone ? "Completed" : "Pending";
     side.appendChild(status);
 
-    if (isDone && task.actual) {
+    if (isDone && savingKeys.has(taskKey(task))) {
+      const saving = document.createElement("span");
+      saving.className = "done-time saving";
+      saving.textContent = "Saving...";
+      side.appendChild(saving);
+    } else if (isDone && task.actual) {
       const when = document.createElement("span");
       when.className = "done-time";
       when.textContent = task.actual;
@@ -653,101 +661,139 @@ function renderTasks() {
 
     div.appendChild(main);
     div.appendChild(side);
-    list.appendChild(div);
+    frag.appendChild(div);
   });
+
+  list.appendChild(frag);
 }
 
-// MARK TASK DONE
+// MARK TASK DONE (optimistic: the screen updates instantly,
+// the save to Google Sheets runs in the background)
+const savingKeys = new Set();     // tasks whose save is still running
+let quietRefreshTimer = null;
+
+function taskKey(t) {
+  return t.spreadsheetId + "|" + t.sheetId + "|" + t.rowNumber;
+}
+
+// Keep tasks that are still saving shown as Completed,
+// even if a refresh returns the old "Pending" value from the sheet.
+function applyPending(tasks) {
+  (tasks || []).forEach(t => {
+    if (savingKeys.has(taskKey(t))) t.status = "Completed";
+  });
+  return tasks;
+}
+
+function currentResult() {
+  return {
+    success: true,
+    employee: (lastResult && lastResult.employee) ||
+      { name: currentName, email: currentEmail, department: "" },
+    tasks: currentTasks
+  };
+}
+
+// One POST to Apps Script, with a 30 s timeout and one automatic retry
+async function postDone(task, attempt = 1) {
+  const body = new URLSearchParams();
+  body.append("name", currentName);
+  body.append("email", currentEmail);
+  body.append("spreadsheetId", task.spreadsheetId);
+  body.append("sheetId", task.sheetId);
+  body.append("rowNumber", task.rowNumber);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+
+  try {
+    const response = await fetch(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+      signal: ctrl.signal
+    });
+    if (!response.ok) throw new Error("Server error: " + response.status);
+
+    const result = await response.json();
+    if (!result.success) {
+      // the server answered "no" - retrying will not help
+      const err = new Error(result.message || "Update failed.");
+      err.final = true;
+      throw err;
+    }
+    return result;
+
+  } catch (e) {
+    if (!e.final && attempt < 2) return postDone(task, attempt + 1);
+    if (e.name === "AbortError") throw new Error("Request timed out.");
+    throw e;
+
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function markDone(task, button) {
   if (!confirm("Are you sure this task is completed?")) {
     return;
   }
 
-  const card = button.closest(".task");
+  const key = taskKey(task);
+  if (savingKeys.has(key)) return;
+  savingKeys.add(key);
 
-  button.disabled = true;
-  button.textContent = "Updating...";
-  button.classList.add("neon-btn");
-  if (card) card.classList.add("neon-working");
+  const prevStatus = task.status;
+  const prevActual = task.actual;
 
+  // 1) Update the screen immediately - no waiting for the server
+  task.status = "Completed";
+  task.actual = new Date().toLocaleString("en-GB");
+  showTaskCompleted(task);
+  renderDashboard(currentResult());
+
+  // 2) Save to the sheet in the background
   try {
-    const body = new URLSearchParams();
-
-    body.append("name", currentName);
-    body.append("email", currentEmail);
-    body.append("spreadsheetId", task.spreadsheetId);
-    body.append("sheetId", task.sheetId);
-    body.append("rowNumber", task.rowNumber);
-
-    const response = await fetch(API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: body.toString()
-    });
-
-    if (!response.ok) {
-      throw new Error("Server error: " + response.status);
-    }
-
-    const result = await response.json();
-
-    if (!result.success) {
-      throw new Error(result.message || "Update failed.");
-    }
-
+    const result = await postDone(task);
+    savingKeys.delete(key);
+    writeCache(currentResult());
+    renderTasks();               // removes the "Saving..." label
     showMessage(
       "dashboardMessage",
       result.message || "Task updated successfully.",
       true
     );
-
-    // green neon flash, then reload the list
-    if (card) {
-      card.classList.remove("neon-working");
-      card.classList.add("neon-success");
-    }
-    button.textContent = "Done ✓";
-    showTaskCompleted(task);
-    await new Promise(resolve => setTimeout(resolve, 600));
-
-    // Turant local update, taaki server ka wait na karna pade
-    task.status = "Completed";
-    task.actual = new Date().toLocaleString("en-GB");
-    renderDashboard({
-      employee: {
-        name: currentName,
-        email: currentEmail,
-        department: document.getElementById("employeeInfo")
-          .textContent.split(" | ")[0]
-      },
-      tasks: currentTasks
-    });
-    writeCache({
-      success: true,
-      employee: {
-        name: currentName,
-        email: currentEmail,
-        department: document.getElementById("employeeInfo")
-          .textContent.split(" | ")[0]
-      },
-      tasks: currentTasks
-    });
-
-    refreshTasks();
+    scheduleQuietRefresh();
 
   } catch (error) {
+    // Save failed: put the task back to Pending so nothing is lost
+    savingKeys.delete(key);
+    task.status = prevStatus;
+    task.actual = prevActual;
+    renderDashboard(currentResult());
     showMessage(
       "dashboardMessage",
-      "Update error: " + error.message
+      "Could not save \"" + (task.task || "task") + "\": " +
+        error.message + " Please press Mark Done again."
     );
-
-    if (card) card.classList.remove("neon-working", "neon-success");
-    button.classList.remove("neon-btn");
-    button.disabled = false;
-    button.textContent = "Mark Done";
   }
+}
+
+// After the last save finishes, sync once with the sheet, silently.
+// Several quick Mark Done clicks lead to just one reload, not one each.
+function scheduleQuietRefresh() {
+  clearTimeout(quietRefreshTimer);
+  quietRefreshTimer = setTimeout(async () => {
+    if (savingKeys.size || refreshing || !currentEmail) return;
+    try {
+      const result = await getTasksFromServer();
+      if (result.success && !savingKeys.size) {
+        applyPending(result.tasks);
+        writeCache(result);
+        renderDashboard(result);
+      }
+    } catch (e) {}
+  }, 4000);
 }
 
 // REFRESH TASKS (fast: list turant dikhti hai, update peeche hota hai)
@@ -772,6 +818,7 @@ async function refreshTasks() {
       throw new Error(result.message || "Refresh failed.");
     }
 
+    applyPending(result.tasks);
     writeCache(result);
     renderDashboard(result);
 
@@ -802,6 +849,7 @@ async function refreshTasks() {
 
 // LOGOUT
 function logout() {
+  clearTimeout(quietRefreshTimer);
   currentName = "";
   currentEmail = "";
   currentTasks = [];

@@ -827,3 +827,11 @@ button:disabled {
   }
   .done-pulse { display: none; }
 }
+
+/* "Saving..." label while a Mark Done is being written to the sheet */
+.done-time.saving {
+  animation: savingBlink 1s ease-in-out infinite;
+}
+@keyframes savingBlink {
+  50% { opacity: .45; }
+}
